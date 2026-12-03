@@ -141,6 +141,9 @@
   var state = null;
   var streaming = false;
   var pendingFiles = [];
+  var renamingId = null;
+  var editingId = null;
+  var recognition = null;
 
   function presetById(id) {
     for (var i = 0; i < PROVIDERS.length; i++) if (PROVIDERS[i].id === id) return PROVIDERS[i];
@@ -155,7 +158,8 @@
       platform: p.platform, docs: p.docs, pricingUrl: p.pricingUrl, balancePath: p.balancePath || '',
       balanceUrl: p.balanceUrl || '', currency: p.currency || 'USD', note: p.note || '',
       temperature: 0.7, maxTokens: 2048, historyLimit: 20, lastTest: '',
-      thinking: 'auto', reasoningEffort: '', thinkingBudget: 1024
+      thinking: 'auto', reasoningEffort: '', thinkingBudget: 1024,
+      webSearch: false, deepSearch: false, readUrl: true, safetyCheck: true, imageModeration: true
     };
   }
 
@@ -174,7 +178,8 @@
       balance: { manual: '', currency: 'CNY', fetched: null },
       sessions: [],
       activeSessionId: null,
-      ui: { view: 'settings', tab: 'overview', accent: 'green', scanlines: true, compact: false, estimateOutput: 512, draftText: '', scroll: 0 }
+      userMeta: { language: '中文', region: '中国' },
+      ui: { view: 'settings', tab: 'overview', accent: 'green', scanlines: true, compact: false, estimateOutput: 512, draftText: '', lang: 'zh-CN', scroll: 0 }
     };
   }
 
@@ -187,10 +192,17 @@
       for (var k in d) if (!(k in s)) s[k] = d[k];
       for (var u in d.ui) if (!(u in s.ui)) s.ui[u] = d.ui[u];
       if (!s.providers || !s.providers.length) s.providers = d.providers;
+      if (!s.userMeta) s.userMeta = d.userMeta;
+      if (!s.ui.lang) s.ui.lang = 'zh-CN';
       s.providers.forEach(function (p) {
         if (p.thinking == null) p.thinking = 'auto';
         if (p.reasoningEffort == null) p.reasoningEffort = '';
         if (p.thinkingBudget == null) p.thinkingBudget = 1024;
+        if (p.webSearch == null) p.webSearch = false;
+        if (p.deepSearch == null) p.deepSearch = false;
+        if (p.readUrl == null) p.readUrl = true;
+        if (p.safetyCheck == null) p.safetyCheck = true;
+        if (p.imageModeration == null) p.imageModeration = true;
       });
       return s;
     } catch (e) {
@@ -241,10 +253,40 @@
   function getPrice(p, model) {
     return state.pricing[priceKey(p, model)] || { c: 'USD', i: 0, o: 0, cache: 0 };
   }
+  function tr(s) {
+    return (typeof i18nText === 'function' && state && state.ui) ? i18nText(s, state.ui.lang) : s;
+  }
+  function applyI18n(root) {
+    if (!state || !state.ui || state.ui.lang === 'zh-CN') return;
+    if (typeof NodeFilter === 'undefined' || !document.createTreeWalker) return;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        var p = n.parentElement;
+        while (p) {
+          if (p.hasAttribute && p.hasAttribute('data-no-i18n')) return NodeFilter.FILTER_REJECT;
+          p = p.parentElement;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach(function (n) {
+      var v = tr(n.nodeValue);
+      if (v !== n.nodeValue) n.nodeValue = v;
+    });
+    $$('[placeholder],[title]', root).forEach(function (el) {
+      if (el.closest && el.closest('[data-no-i18n]')) return;
+      var ph = el.getAttribute('placeholder');
+      if (ph) el.setAttribute('placeholder', tr(ph));
+      var ti = el.getAttribute('title');
+      if (ti) el.setAttribute('title', tr(ti));
+    });
+  }
   function toast(msg, type) {
     var el = document.createElement('div');
     el.className = 'toast' + (type ? ' ' + type : '');
-    el.textContent = '[' + (type === 'err' ? 'ERR' : type === 'warn' ? 'WARN' : ' OK') + '] ' + msg;
+    el.textContent = '[' + (type === 'err' ? 'ERR' : type === 'warn' ? 'WARN' : ' OK') + '] ' + tr(msg);
     $('#toastLayer').appendChild(el);
     setTimeout(function () { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(function () { el.remove(); }, 320); }, 3600);
   }
@@ -298,6 +340,8 @@
     state.variables.forEach(function (v) { if (v.key) m[v.key] = v.value; });
     var p = activeProvider();
     m.provider = p.name; m.model = p.model;
+    m.user_language = (state.userMeta && state.userMeta.language) || '';
+    m.region = (state.userMeta && state.userMeta.region) || '';
     if (extra) for (var k in extra) m[k] = extra[k];
     return m;
   }
@@ -308,20 +352,46 @@
     });
   }
 
-  /* ---------------- markdown lite ---------------- */
-  function mdLite(src) {
-    var blocks = [];
-    var s = esc(src == null ? '' : src);
+  /* ---------------- markdown / mermaid ---------------- */
+  function mdLiteFallback(src) {
+    var blocks = [], s = esc(src == null ? '' : src);
     s = s.replace(/```([\w+-]*)\n?([\s\S]*?)```/g, function (m, lang, code) {
       blocks.push('<pre><code data-lang="' + esc(lang) + '">' + code.replace(/\n$/, '') + '</code></pre>');
       return '\u0000B' + (blocks.length - 1) + '\u0000';
     });
     s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
-    s = s.replace(/^##\s+/gm, '<b>&gt; </b>');
     s = s.split('\n').join('<br>');
-    s = s.replace(/\u0000B(\d+)\u0000/g, function (m, i) { return blocks[Number(i)]; });
-    return s;
+    return s.replace(/\u0000B(\d+)\u0000/g, function (m, i) { return blocks[Number(i)]; });
+  }
+  function mdLite(src) {
+    var s = String(src == null ? '' : src);
+    if (typeof marked === 'undefined') return mdLiteFallback(s);
+    s = s.replace(/```mermaid\s*\n([\s\S]*?)```/gi, function (m, code) {
+      return '<pre class="mermaid">' + esc(code.trim()) + '</pre>';
+    });
+    var html = marked.parse(s, { breaks: true, gfm: true });
+    html = html.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/\son\w+\s*=\s*"[^"]*"/gi, '');
+    return html;
+  }
+  var mermaidSeq = 0;
+  function renderMermaid(root) {
+    if (typeof mermaid === 'undefined') return;
+    var nodes = (root || document).querySelectorAll('pre.mermaid');
+    Array.prototype.forEach.call(nodes, function (n) {
+      if (n.getAttribute('data-mermaid-done')) return;
+      n.setAttribute('data-mermaid-done', '1');
+      var code = n.textContent || '';
+      var holder = document.createElement('div');
+      holder.className = 'mermaid-holder';
+      if (n.parentNode) n.parentNode.insertBefore(holder, n);
+      n.style.display = 'none';
+      mermaid.render('mmd-' + (++mermaidSeq), code).then(function (res) {
+        holder.innerHTML = res.svg;
+      }).catch(function (e) {
+        holder.innerHTML = '<pre class="mermaid-error">' + esc(e && e.message ? e.message : String(e)) + '</pre>';
+      });
+    });
   }
 
   /* ---------------- 渲染：骨架 ---------------- */
@@ -332,6 +402,7 @@
     document.body.setAttribute('data-accent', state.ui.accent);
     document.body.setAttribute('data-scanlines', state.ui.scanlines ? 'on' : 'off');
     document.body.classList.toggle('compact', !!state.ui.compact);
+    if (document.documentElement) document.documentElement.lang = state.ui.lang;
 
     $('#app').innerHTML =
       '<div class="app-shell">' +
@@ -351,6 +422,10 @@
     }
     if (state.ui.view === 'chat' && scrollLog >= 0) $('#chatLog').scrollTop = scrollLog;
     if (state.ui.view === 'chat' && scrollLog < 0) scrollChatBottom();
+    renderMermaid(document);
+    applyI18n(document);
+    var ri = $('[data-role="rename-input"]'); if (ri) { ri.focus(); ri.select(); }
+    var ei = $('[data-role="edit-input"]'); if (ei) { ei.focus(); }
   }
 
   var navSaveTimer = null;
@@ -382,7 +457,7 @@
     var bal = balanceHTML();
     return '<span class="logo">root@api-shell <small>v2.0</small></span>' +
       '<span class="topbar-sep">/</span>' +
-      '<span class="chip"><span class="dot"></span><b>' + esc(p.name) + '</b> ' + esc(p.model || '未选模型') + '</span>' +
+      '<span class="chip" data-no-i18n><span class="dot"></span><b>' + esc(p.name) + '</b> ' + esc(p.model || '未选模型') + '</span>' +
       '<span class="chip">' + bal + '</span>' +
       '<span class="topbar-spacer"></span>' +
       '<button class="btn ' + (state.ui.view === 'settings' ? 'active' : '') + '" data-action="view-settings">[ 设置 ]</button>' +
@@ -399,10 +474,14 @@
     var s = state.sessions.slice().sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
     var items = s.map(function (x, i) {
       var cost = x.messages.reduce(function (a, m) { return a + (m.usage && m.usage.cost || 0); }, 0);
+      var titleHTML = renamingId === x.id
+        ? '<input class="rename-input" data-role="rename-input" value="' + esc(x.title || '') + '" data-id="' + x.id + '">'
+        : '<span class="title" data-no-i18n>' + esc(x.title || '未命名会话') + '</span>';
       return '<div class="session-item ' + (x.id === state.activeSessionId ? 'active' : '') + '" data-action="select-session" data-id="' + x.id + '">' +
         '<span class="idx">' + ('0' + (i + 1)).slice(-2) + '</span>' +
-        '<span class="body"><span class="title">' + esc(x.title || '未命名会话') + '</span></span>' +
+        '<span class="body">' + titleHTML + '</span>' +
         '<span class="meta">' + x.messages.length + ' 条 · ' + money(cost, 'CNY') + '</span>' +
+        (renamingId === x.id ? '' : '<span class="rename" data-action="rename-session" data-id="' + x.id + '" title="重命名会话">✎</span>') +
         '<span class="del" data-action="delete-session" data-id="' + x.id + '" title="删除会话">×</span></div>';
     }).join('');
     var u = totalUsage();
@@ -483,7 +562,7 @@
   }
   function effortSelect(p) {
     var opts = [['', '默认（不发送该字段）'], ['low', 'low'], ['medium', 'medium'], ['high', 'high']];
-    return '<select data-bind="provider.reasoningEffort">' +
+    return '<select data-bind="provider.reasoningEffort"' + (p.thinking === 'disabled' ? ' disabled' : '') + '>' +
       opts.map(function (o) {
         return '<option value="' + o[0] + '"' + ((p.reasoningEffort || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
       }).join('') + '</select>';
@@ -526,9 +605,15 @@
           '<div class="field"><label>上下文携带条数（不含当前输入）</label><input type="number" min="0" data-bind="provider.historyLimit" value="' + esc(p.historyLimit) + '"></div>' +
           '<div class="field"><label>余额币种</label><select data-bind="provider.currency"><option value="CNY"' + (p.currency === 'CNY' ? ' selected' : '') + '>CNY ¥</option><option value="USD"' + (p.currency === 'USD' ? ' selected' : '') + '>USD $</option></select></div>' +
           '<div class="field"><label>思考模式</label>' + thinkingSelect(p) + '</div>' +
-          '<div class="field"><label>推理强度（OpenAI / OpenRouter）</label>' + effortSelect(p) + '</div>' +
+          '<div class="field"><label>推理强度（OpenAI / OpenRouter；关闭思考时不可用）</label>' + effortSelect(p) + '</div>' +
           '<div class="field"><label>思考预算 tokens（Anthropic）</label><input type="number" min="0" data-bind="provider.thinkingBudget" value="' + esc(p.thinkingBudget) + '"></div>' +
           '<div class="hint full">思考相关字段仅在支持的模型上生效；部分服务会忽略不支持的字段，也可能直接返回参数错误。返回的思考内容会折叠显示在回答上方。</div>' +
+          '<div class="field"><label>联网搜索</label><select data-bind="provider.webSearch"><option value="false"' + (!p.webSearch ? ' selected' : '') + '>关闭</option><option value="true"' + (p.webSearch ? ' selected' : '') + '>开启</option></select></div>' +
+          '<div class="field"><label>深度思考搜索（同时开启思考与搜索）</label><select data-bind="provider.deepSearch"><option value="false"' + (!p.deepSearch ? ' selected' : '') + '>关闭</option><option value="true"' + (p.deepSearch ? ' selected' : '') + '>开启</option></select></div>' +
+          '<div class="field"><label>阅读链接</label><select data-bind="provider.readUrl"><option value="false"' + (!p.readUrl ? ' selected' : '') + '>关闭</option><option value="true"' + (p.readUrl ? ' selected' : '') + '>开启</option></select></div>' +
+          '<div class="field"><label>内容安全审核</label><select data-bind="provider.safetyCheck"><option value="false"' + (!p.safetyCheck ? ' selected' : '') + '>关闭</option><option value="true"' + (p.safetyCheck ? ' selected' : '') + '>开启</option></select></div>' +
+          '<div class="field"><label>图片审核</label><select data-bind="provider.imageModeration"><option value="false"' + (!p.imageModeration ? ' selected' : '') + '>关闭</option><option value="true"' + (p.imageModeration ? ' selected' : '') + '>开启</option></select></div>' +
+          '<div class="hint full">搜索 / 阅读链接会在请求中附带 DeepSeek 服务端工具；其他提供商可能会忽略。内容安全与图片审核对应 safety_check 参数。</div>' +
           '<div class="field full"><label>余额接口（相对 Base URL 的路径，或完整 URL；留空表示不支持 API 查询）</label><input type="text" data-bind="provider.balancePath" value="' + esc(p.balancePath || '') + '" placeholder="/user/balance 或 https://..."></div>' +
         '</div>' +
         '<div class="form-actions">' +
@@ -538,7 +623,7 @@
           (p.docs || pre.docs ? '<a class="btn" href="' + esc(p.docs || pre.docs) + '" target="_blank" rel="noopener">API 文档 ↗</a>' : '') +
         '</div>' +
         (p.note ? '<div class="warn-note" style="margin-top:9px">// ' + esc(p.note) + '</div>' : '') +
-        '<div class="output" id="testResult" style="margin-top:9px">' + esc(p.lastTest || '> 等待测试… 测试会请求 Base URL + /models，仅读取模型列表。') + '</div>' +
+        '<div class="output" id="testResult" data-no-i18n style="margin-top:9px">' + esc(p.lastTest || '> 等待测试… 测试会请求 Base URL + /models，仅读取模型列表。') + '</div>' +
       '</div>' +
       '<div class="hint" style="margin-top:9px">常用开放平台：' +
         '<a href="https://platform.deepseek.com" target="_blank" rel="noopener">DeepSeek</a> · ' +
@@ -567,9 +652,9 @@
       '<div class="hint" style="margin-bottom:10px">变量语法 <b>{{key}}</b>。内置：<b>' + builtins.map(function (b) { return esc(b[0]); }).join('</b> <b>') + '</b>；自定义变量见下表。发送时 system 与用户模板都会渲染。</div>' +
       '<div class="grid cols-2">' +
         '<div class="panel"><div class="panel-title">SYSTEM PROMPT <span class="tag">' + state.prompts.system.length + ' chars</span></div>' +
-          '<textarea class="code" data-bind="prompts.system" data-live="preview" spellcheck="false">' + esc(state.prompts.system) + '</textarea></div>' +
+          '<textarea data-no-i18n class="code" data-bind="prompts.system" data-live="preview" spellcheck="false">' + esc(state.prompts.system) + '</textarea></div>' +
         '<div class="panel"><div class="panel-title">MESSAGE TEMPLATE <span class="tag">' + state.prompts.template.length + ' chars</span></div>' +
-          '<textarea class="code" data-bind="prompts.template" data-live="preview" spellcheck="false">' + esc(state.prompts.template) + '</textarea>' +
+          '<textarea data-no-i18n class="code" data-bind="prompts.template" data-live="preview" spellcheck="false">' + esc(state.prompts.template) + '</textarea>' +
           '<div class="form-actions">' + PROMPT_PRESETS.map(function (x) {
             return '<button class="btn sm" data-action="preset-prompt" data-id="' + x.id + '">' + x.name + '</button>';
           }).join('') + '</div></div>' +
@@ -581,7 +666,7 @@
         '<div class="hint" style="margin-top:8px">内置值：' + builtins.map(function (b) { return esc(b[0]) + '=' + esc(b[1]); }).join(' · ') + '</div>' +
       '</div>' +
       '<div class="panel" style="margin-top:12px"><div class="panel-title">渲染预览 <span class="tag">sample input = "帮我写一个快速排序"</span></div>' +
-        '<div class="output" id="previewBox">' + previewHTML() + '</div></div>' +
+        '<div class="output" id="previewBox" data-no-i18n>' + previewHTML() + '</div></div>' +
     '</section>';
   }
   function previewHTML() {
@@ -633,10 +718,10 @@
       '</div>' +
       '<div class="panel" style="margin-top:12px"><div class="panel-title">Token / 费用估算器 <span class="tag">启发式 tokenizer</span></div>' +
         '<div class="grid cols-2">' +
-          '<div><textarea id="estimatorText" class="code" spellcheck="false" placeholder="粘贴要估算的文本…">// 在此粘贴文本，例如：\nfunction quickSort(arr) { return arr.length < 2 ? arr : quickSort(arr.slice(1)); }\n你好，世界！</textarea>' +
+          '<div><textarea data-no-i18n id="estimatorText" class="code" spellcheck="false" placeholder="粘贴要估算的文本…">// 在此粘贴文本，例如：\nfunction quickSort(arr) { return arr.length < 2 ? arr : quickSort(arr.slice(1)); }\n你好，世界！</textarea>' +
             '<div class="inline" style="margin-top:8px"><span class="mono-note">假设输出 tokens</span><input type="number" id="estimatorOut" min="0" style="width:90px" value="' + esc(state.ui.estimateOutput) + '">' +
             '<button class="btn sm" data-action="estimate">估算 →</button></div></div>' +
-          '<div><div class="output" id="estimatorResult">&gt; 等待输入…</div>' +
+          '<div><div class="output" id="estimatorResult" data-no-i18n>&gt; 等待输入…</div>' +
             '<div class="warn-note" style="margin-top:7px">// tokenizer 为字符级启发式估算（中日韩 1 字≈1 token，英文 4 字符≈1 token），与厂商真实分词可能有 ±20% 误差；实际账单以 API 返回的 usage 为准。</div></div>' +
         '</div></div>' +
       '<div class="panel" style="margin-top:12px"><div class="panel-title">累计用量 <span class="tag">' + u.count + ' 次计费</span></div>' +
@@ -676,13 +761,37 @@
           '<input type="file" id="importFile" accept=".json,application/json" hidden>' +
           '<div class="hint" style="margin-top:10px">旧版 demo：<a href="' + LEGACY_URL + '" target="_blank" rel="noopener">DeepSeek Chat Demo ↗</a></div>' +
         '</div>' +
+      '</div>' +
+      '<div class="panel" style="margin-top:12px"><div class="panel-title">语言 / 地区 / 用户元信息</div>' +
+        '<div class="hint">界面语言用于切换简体中文 / 繁体中文 / 英文；用户语言与所在地会写入 system prompt，并作为元数据随请求发送。</div>' +
+        '<div class="form-grid" style="margin-top:10px">' +
+          '<div class="field"><label>界面语言</label><select data-bind="ui.lang">' +
+            [['zh-CN', '简体中文'], ['zh-TW', '繁體中文'], ['en', 'English']].map(function (o) {
+              return '<option value="' + o[0] + '"' + (ui.lang === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+            }).join('') + '</select></div>' +
+          '<div class="field"><label>用户语言</label><select data-bind="userMeta.language">' +
+            ['中文', 'English', '日本語', '한국어', '其他'].map(function (o) {
+              return '<option value="' + o + '"' + ((state.userMeta.language) === o ? ' selected' : '') + '>' + o + '</option>';
+            }).join('') + '</select></div>' +
+          '<div class="field"><label>所在地</label><select data-bind="userMeta.region">' +
+            ['中国', '中国香港', '中国台湾', '新加坡', '日本', '美国', '英国', '德国', '其他'].map(function (o) {
+              return '<option value="' + o + '"' + ((state.userMeta.region) === o ? ' selected' : '') + '>' + o + '</option>';
+            }).join('') + '</select></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="panel" style="margin-top:12px"><div class="panel-title">历史对话</div>' +
+        '<div class="hint">导出为 JSON；导入会<b>覆盖当前全部会话</b>，操作不可撤销。建议先导出备份。</div>' +
+        '<div class="form-actions">' +
+          '<button class="btn" data-action="export-history">导出历史对话</button>' +
+          '<button class="btn danger" data-action="import-history">导入历史对话（覆盖）</button>' +
+        '</div><input type="file" id="historyFile" accept=".json,application/json" hidden>' +
       '</div></section>';
   }
 
   /* ---------------- 渲染：聊天 ---------------- */
   function chatHTML() {
     var s = activeSession(), p = activeProvider();
-    var msgs = s ? s.messages.map(function (m) {
+    var msgs = s ? s.messages.map(function (m, mi) {
       var foot = '';
       if (m.role === 'assistant' && m.usage) {
         var us = m.usage;
@@ -690,37 +799,49 @@
           (us.reasoningTokens ? ' (思考 ' + us.reasoningTokens + ')' : '') + '</span>' +
           '<span>' + money(us.cost, us.currency) + (us.estimated ? ' (估算)' : '') + '</span>' +
           (us.latency ? '<span>' + (us.latency / 1000).toFixed(1) + 's</span>' : '') +
-          '<button class="btn ghost" data-action="regenerate" data-id="' + m.id + '">重新生成</button>';
+          '<button class="btn ghost" data-action="regenerate" data-id="' + m.id + '">重新生成</button>' +
+          (mi === s.messages.length - 1 ? '<button class="btn ghost" data-action="continue-generation">继续生成</button>' : '') +
+          (m.content ? '<button class="btn ghost" data-action="speak" data-id="' + m.id + '">朗读</button>' : '');
+      }
+      if (m.role === 'user' && !streaming) {
+        foot = '<button class="btn ghost" data-action="edit-message" data-id="' + m.id + '">编辑消息</button>';
       }
       var reasoning = m.reasoning ? '<details class="reasoning"><summary>思考过程（约 ' + est(m.reasoning) + ' tokens）</summary>' +
-        '<div class="reasoning-body">' + mdLite(m.reasoning) + '</div></details>' : '';
+        '<div class="reasoning-body" data-no-i18n>' + mdLite(m.reasoning) + '</div></details>' : '';
       var atts = (m.attachments || []).map(function (a) {
-        return '<span class="att-chip"><span>' + (a.kind === 'image' ? '[图]' : '[文]') + '</span><span class="name">' + esc(a.name) + '</span><span class="mono-note">' + fmtSize(a.size) + '</span></span>';
+        return '<span class="att-chip"><span>' + (a.kind === 'image' ? '[图]' : (a.kind === 'file' ? '[档]' : '[文]')) + '</span><span class="name" data-no-i18n>' + esc(a.name) + '</span><span class="mono-note">' + fmtSize(a.size) + '</span></span>';
       }).join('');
+      var bodyHTML = editingId === m.id
+        ? '<div class="edit-box"><textarea data-no-i18n data-role="edit-input" data-id="' + m.id + '">' + esc(m.rawContent != null ? m.rawContent : m.content) + '</textarea>' +
+          '<div class="inline"><button class="btn sm primary" data-action="save-edit" data-id="' + m.id + '">保存并重发</button>' +
+          '<button class="btn sm" data-action="cancel-edit">取消</button></div></div>'
+        : '<div class="msg-body" data-no-i18n>' + mdLite(m.content) + (m.streaming ? '<span class="cursor">_</span>' : '') + '</div>';
       return '<div class="msg ' + m.role + '" data-msg-id="' + m.id + '">' +
         '<div class="msg-head"><span class="who">' + (m.role === 'user' ? 'user@local' : 'assistant@' + esc(usName(m))) + '</span>' +
         '<span class="ts">' + esc(m.ts || '') + '</span><span class="spacer"></span></div>' +
-        reasoning +
-        '<div class="msg-body">' + mdLite(m.content) + (m.streaming ? '<span class="cursor">_</span>' : '') + '</div>' +
+        reasoning + bodyHTML +
         (atts ? '<div class="msg-attachments">' + atts + '</div>' : '') +
         (foot ? '<div class="msg-foot">' + foot + '</div>' : '') +
       '</div>';
     }).join('') : '<div class="empty">暂无消息。输入内容开始对话。<br>提示：先在设置里配置 API Key。</div>';
     return '<div class="chat-shell">' +
-      '<div class="chat-head"><span class="title">$ ' + esc(s ? s.title : 'no session') + '</span>' +
+      '<div class="chat-head"><span class="title" data-no-i18n>$ ' + esc(s ? s.title : 'no session') + '</span>' +
         '<span class="chip">' + esc(p.name) + ' / ' + esc(p.model) + '</span><span class="spacer"></span>' +
         '<button class="btn sm" data-action="clear-chat">清空当前会话</button>' +
         '<button class="btn sm" data-action="view-settings">设置</button></div>' +
       '<div class="chat-log" id="chatLog">' + msgs + '</div>' +
       '<div class="composer">' +
         '<div class="prompt-line"><span class="path">~/chat</span> user@api-shell:$</div>' +
-        '<textarea id="chatInput" placeholder="输入消息，Enter 发送，Shift+Enter 换行；可粘贴图片或拖入文件" ' + (streaming ? 'disabled' : '') + '>' + esc(state.ui.draftText || '') + '</textarea>' +
+        '<textarea data-no-i18n id="chatInput" placeholder="输入消息，Enter 发送，Shift+Enter 换行；可粘贴图片或拖入文件" ' + (streaming ? 'disabled' : '') + '>' + esc(state.ui.draftText || '') + '</textarea>' +
         '<div class="composer-tools">' +
           '<button class="btn sm" data-action="attach" ' + (streaming ? 'disabled' : '') + '>＋ 附件</button>' +
-          '<input type="file" id="attachInput" hidden multiple accept="image/*,.txt,.md,.markdown,.json,.csv,.tsv,.log,.js,.jsx,.ts,.tsx,.py,.java,.c,.cpp,.h,.go,.rs,.html,.css,.xml,.yaml,.yml,.sql">' +
+          '<button class="btn sm" id="micBtn" data-action="voice-input" ' + (streaming ? 'disabled' : '') + '>[MIC] 语音输入</button>' +
+          '<input type="file" id="attachInput" hidden multiple accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.markdown,.json,.csv,.tsv,.log,.js,.jsx,.ts,.tsx,.py,.java,.c,.cpp,.h,.go,.rs,.html,.css,.xml,.yaml,.yml,.sql">' +
+          '<button class="mini-menu-btn ' + (p.webSearch ? 'on' : '') + '" data-action="toggle-flag" data-flag="webSearch" title="联网搜索">搜索 ' + (p.webSearch ? 'ON' : 'OFF') + '</button>' +
+          '<button class="mini-menu-btn ' + (p.readUrl ? 'on' : '') + '" data-action="toggle-flag" data-flag="readUrl" title="阅读链接">链接 ' + (p.readUrl ? 'ON' : 'OFF') + '</button>' +
           '<button class="mini-menu-btn" id="thinkingBtn" title="跟随=不发送 thinking 字段；开启/关闭会显式发送" data-action="mini-menu" data-menu="thinking"><span class="mono-note">思考</span><b>' + esc(THINK_LABELS[p.thinking] || '跟随') + '</b><span class="caret">▾</span></button>' +
-          '<button class="mini-menu-btn" id="effortBtn" title="默认=不发送 reasoning_effort，由模型决定推理强度；仅 OpenAI / OpenRouter / 自定义接口支持" data-action="mini-menu" data-menu="effort"><span class="mono-note">强度</span><b>' + esc(EFFORT_LABELS[p.reasoningEffort || ''] || '默认') + '</b><span class="caret">▾</span></button>' +
-          '<span class="mono-note">图片 ≤8MB（自动压缩），文本 ≤300KB；PDF / Word 请先转为文本</span>' +
+          '<button class="mini-menu-btn" id="effortBtn" title="默认=不发送 reasoning_effort，由模型决定推理强度；仅 OpenAI / OpenRouter / 自定义接口支持；关闭思考时不可用" data-action="mini-menu" data-menu="effort"' + (p.thinking === 'disabled' ? ' disabled' : '') + '><span class="mono-note">强度</span><b>' + esc(EFFORT_LABELS[p.reasoningEffort || ''] || '默认') + '</b><span class="caret">▾</span></button>' +
+          '<span class="mono-note">图片 ≤8MB（压缩），文本 ≤300KB，文档 ≤2MB（base64 随请求发送，是否可解析取决于模型）</span>' +
           '<span class="mono-note">详细思考参数见「设置 → 模型提供商」</span>' +
         '</div>' +
         '<div class="mini-menu-pop" id="miniMenuPop" hidden></div>' +
@@ -772,7 +893,7 @@
     return pendingFiles.map(function (a, i) {
       return '<span class="att-chip">' +
         (a.kind === 'image' ? '<img src="' + a.dataUrl + '" alt="">' : '') +
-        '<span class="name">' + esc(a.name) + '</span><span class="mono-note">' + fmtSize(a.size) + '</span>' +
+        '<span class="name" data-no-i18n>' + esc(a.name) + '</span><span class="mono-note">' + fmtSize(a.size) + '</span>' +
         '<span class="remove" data-action="remove-attachment" data-index="' + i + '" title="移除">×</span></span>';
     }).join('');
   }
@@ -789,6 +910,7 @@
 
   /* ---------------- 附件 ---------------- */
   var TEXT_EXT = /\.(txt|md|markdown|json|csv|tsv|log|js|jsx|ts|tsx|py|java|c|cpp|h|go|rs|html|css|xml|yaml|yml|sql)$/i;
+  var DOC_EXT = /\.(pdf|docx?|xlsx?|pptx?)$/i;
   function isTextFile(file) {
     return file.type.indexOf('text/') === 0 || file.type === 'application/json' || TEXT_EXT.test(file.name);
   }
@@ -811,6 +933,15 @@
         };
         reader.onerror = function () { toast('文件读取失败：' + file.name, 'err'); };
         reader.readAsText(file);
+      } else if (DOC_EXT.test(file.name)) {
+        if (file.size > 2 * 1024 * 1024) { toast('文档超过 2 MB：' + file.name, 'warn'); return; }
+        var dr = new FileReader();
+        dr.onload = function () {
+          pendingFiles.push({ kind: 'file', name: file.name, size: file.size, type: file.type || 'application/octet-stream', dataUrl: String(dr.result || '') });
+          renderAttachmentTray(); toast('已添加文档（base64）：' + file.name);
+        };
+        dr.onerror = function () { toast('文档读取失败：' + file.name, 'err'); };
+        dr.readAsDataURL(file);
       } else {
         toast('暂不支持 ' + file.name + '，请转为图片或文本文件', 'warn');
       }
@@ -847,6 +978,49 @@
     var el = $('#chatLog');
     if (el) el.scrollTop = el.scrollHeight;
   }
+  function exportHistory() {
+    var blob = new Blob([JSON.stringify({ version: 2, sessions: state.sessions }, null, 2)], { type: 'application/json' });
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = 'api-shell-history-' + dateStr() + '.json'; a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    toast('历史对话已导出');
+  }
+  var speakingId = null;
+  function speakText(text, id) {
+    if (typeof speechSynthesis === 'undefined') { toast('当前浏览器不支持朗读', 'warn'); return; }
+    if (speakingId === id) { speechSynthesis.cancel(); speakingId = null; return; }
+    speechSynthesis.cancel();
+    var u = new SpeechSynthesisUtterance(String(text || '').replace(/```[\s\S]*?```/g, '代码已省略'));
+    var lang = (state.userMeta && state.userMeta.language) || '';
+    u.lang = lang.indexOf('English') >= 0 ? 'en-US' : (lang === '中文' ? 'zh-CN' : 'zh-CN');
+    u.rate = 1;
+    speakingId = id;
+    u.onend = u.onerror = function () { speakingId = null; };
+    speechSynthesis.speak(u);
+  }
+  function toggleVoiceInput() {
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { toast('当前浏览器不支持语音输入', 'warn'); return; }
+    if (recognition) { recognition.stop(); recognition = null; return; }
+    recognition = new SR();
+    recognition.lang = (state.userMeta && state.userMeta.language && state.userMeta.language.indexOf('English') >= 0) ? 'en-US' : 'zh-CN';
+    recognition.interimResults = false;
+    var btn = $('#micBtn');
+    if (btn) { btn.classList.add('listening'); btn.textContent = '[MIC] 监听中…'; }
+    recognition.onresult = function (e) {
+      var txt = e.results[0][0].transcript;
+      var input = $('#chatInput');
+      if (input) {
+        input.value = (input.value ? input.value + ' ' : '') + txt;
+        state.ui.draftText = input.value; save(); refreshEstimate();
+      }
+    };
+    recognition.onend = recognition.onerror = function () {
+      recognition = null;
+      var b = $('#micBtn'); if (b) { b.classList.remove('listening'); b.textContent = '[MIC] 语音输入'; }
+    };
+    recognition.start();
+  }
   function openMiniMenu(type, btn) {
     var pop = $('#miniMenuPop');
     if (!pop || !btn) return;
@@ -874,7 +1048,7 @@
     if (!node) {
       node = document.createElement('details');
       node.className = 'reasoning';
-      node.innerHTML = '<summary>思考过程</summary><div class="reasoning-body"></div>';
+      node.innerHTML = '<summary>思考过程</summary><div class="reasoning-body" data-no-i18n></div>';
       var body = msg.querySelector('.msg-body');
       if (body) msg.insertBefore(node, body); else msg.appendChild(node);
     }
@@ -904,16 +1078,40 @@
     if (pop && !pop.hidden && (!el || el.getAttribute('data-action') !== 'mini-menu-select')) pop.hidden = true;
     if (!el) return;
     var action = el.getAttribute('data-action');
-    if (action === 'mini-menu') { openMiniMenu(el.getAttribute('data-menu'), el); return; }
+    if (action === 'mini-menu') {
+      var menuType = el.getAttribute('data-menu');
+      if (menuType === 'effort' && activeProvider().thinking === 'disabled') {
+        toast('思考已关闭，推理强度不可用', 'warn'); return;
+      }
+      openMiniMenu(menuType, el); return;
+    }
     if (action === 'mini-menu-select') {
       var mt = el.getAttribute('data-menu-type'), mv = el.getAttribute('data-menu-value');
       var ap = activeProvider();
-      if (mt === 'thinking') ap.thinking = mv; else ap.reasoningEffort = mv;
+      if (mt === 'thinking') {
+        ap.thinking = mv;
+        if (mv === 'disabled') ap.reasoningEffort = '';
+      } else {
+        if (ap.thinking === 'disabled') { toast('思考已关闭，推理强度不可用', 'warn'); if (pop) pop.hidden = true; return; }
+        ap.reasoningEffort = mv;
+      }
       save();
       var btn = $(mt === 'thinking' ? '#thinkingBtn' : '#effortBtn');
       if (btn) {
         var label = mt === 'thinking' ? (THINK_LABELS[mv] || '跟随') : (EFFORT_LABELS[mv] || '默认');
         var b = btn.querySelector('b'); if (b) b.textContent = label;
+      }
+      if (mt === 'thinking') {
+        var eb = $('#effortBtn');
+        if (eb) {
+          eb.disabled = mv === 'disabled';
+          if (mv === 'disabled') { var elb = eb.querySelector('b'); if (elb) elb.textContent = '默认'; }
+        }
+        var es = $('[data-bind="provider.reasoningEffort"]');
+        if (es) {
+          es.disabled = mv === 'disabled';
+          if (mv === 'disabled') es.value = '';
+        }
       }
       if (pop) pop.hidden = true;
       return;
@@ -942,6 +1140,42 @@
     if (action === 'clear-chat') {
       var s = activeSession(); if (s) { s.messages = []; s.updatedAt = Date.now(); clearComposer(); save(); renderApp(); } return;
     }
+    if (action === 'rename-session') { renamingId = id; renderApp(true); return; }
+    if (action === 'edit-message') { editingId = id; renderApp(true); return; }
+    if (action === 'cancel-edit') { editingId = null; renderApp(true); return; }
+    if (action === 'save-edit') {
+      var ed = $('[data-role="edit-input"]');
+      var val = ed ? ed.value.trim() : '';
+      if (!val) { toast('消息内容不能为空', 'warn'); return; }
+      var ses = activeSession(), idx = ses ? ses.messages.findIndex(function (m) { return m.id === id; }) : -1;
+      if (idx < 0) return;
+      var target = ses.messages[idx];
+      target.content = val; target.rawContent = val; target.payload = renderTemplate(state.prompts.template, { input: val });
+      delete target.attachments;
+      ses.messages = ses.messages.slice(0, idx + 1);
+      editingId = null;
+      var ci = $('#chatInput'); if (ci) ci.value = '';
+      state.ui.draftText = ''; pendingFiles = [];
+      save(); renderApp(true); sendChat(true, id);
+      return;
+    }
+    if (action === 'continue-generation') { sendChat(false, null, 'continue'); return; }
+    if (action === 'speak') {
+      var sm = null;
+      if (s) s.messages.forEach(function (m) { if (m.id === id) sm = m; });
+      speakText(sm ? sm.content : '', id); return;
+    }
+    if (action === 'voice-input') { toggleVoiceInput(); return; }
+    if (action === 'toggle-flag') {
+      var flag = el.getAttribute('data-flag');
+      var cur = activeProvider();
+      cur[flag] = !cur[flag];
+      if (flag === 'webSearch' && cur[flag]) cur.deepSearch = false;
+      if (flag === 'webSearch' && !cur[flag]) cur.deepSearch = false;
+      save(); renderApp(true); return;
+    }
+    if (action === 'export-history') { exportHistory(); return; }
+    if (action === 'import-history') { var hf = $('#historyFile'); if (hf) hf.click(); return; }
     if (action === 'attach') {
       var fi = $('#attachInput'); if (fi) fi.click(); return;
     }
@@ -963,7 +1197,7 @@
       save(); renderApp(true); return;
     }
     if (action === 'delete-provider') {
-      if (!confirm('删除该提供商配置？此操作不可撤销。')) return;
+      if (!confirm(tr('删除该提供商配置？此操作不可撤销。'))) return;
       state.providers = state.providers.filter(function (x) { return x.id !== id; });
       if (!state.providers.length) state.providers = [makeProvider('deepseek')];
       state.activeProviderId = state.providers[0].id; save(); renderApp(true); return;
@@ -984,7 +1218,7 @@
     if (action === 'preset-prompt') {
       var preset = PROMPT_PRESETS.filter(function (x) { return x.id === id; })[0];
       if (preset) {
-        if (!confirm('用「' + preset.name + '」预设覆盖当前 system prompt 与消息模板？')) return;
+        if (!confirm(tr('用「' + preset.name + '」预设覆盖当前 system prompt 与消息模板？'))) return;
         state.prompts.system = preset.system; state.prompts.template = preset.template; save(); renderApp(true);
       }
       return;
@@ -1002,7 +1236,7 @@
     }
     if (action === 'import-config') { var f = $('#importFile'); if (f) f.click(); return; }
     if (action === 'reset-all') {
-      if (!confirm('重置所有设置、会话与用量？将清除本机保存的全部数据。')) return;
+      if (!confirm(tr('重置所有设置、会话与用量？将清除本机保存的全部数据。'))) return;
       localStorage.removeItem(STORAGE_KEY); state = defaultState(); save(); renderApp(); toast('已重置'); return;
     }
     if (action === 'send') { sendChat(false); return; }
@@ -1033,6 +1267,21 @@
 
   document.addEventListener('change', function (ev) {
     var el = ev.target;
+    if (el.id === 'historyFile' && el.files && el.files[0]) {
+      var hr = new FileReader();
+      hr.onload = function () {
+        try {
+          var obj = JSON.parse(hr.result);
+          var list = obj.sessions || obj;
+          if (!Array.isArray(list)) throw new Error('格式不正确');
+          if (!confirm(tr('导入会覆盖当前全部会话，确定继续？'))) return;
+          state.sessions = list;
+          state.activeSessionId = list.length ? list[0].id : null;
+          save(); renderApp(); toast('历史对话已导入');
+        } catch (e) { toast('导入失败：' + e.message, 'err'); }
+      };
+      hr.readAsText(el.files[0]); el.value = ''; return;
+    }
     if (el.id === 'attachInput') {
       if (el.files && el.files.length) handleFiles(el.files);
       el.value = '';
@@ -1055,7 +1304,15 @@
 
   document.addEventListener('keydown', function (ev) {
     if (ev.target.id === 'chatInput' && ev.key === 'Enter' && !ev.shiftKey) {
-      ev.preventDefault(); sendChat(false);
+      ev.preventDefault(); sendChat(false); return;
+    }
+    if (ev.target.getAttribute && ev.target.getAttribute('data-role') === 'rename-input') {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        var s = state.sessions.filter(function (x) { return x.id === ev.target.getAttribute('data-id'); })[0];
+        if (s && ev.target.value.trim()) s.title = ev.target.value.trim();
+        renamingId = null; save(); renderApp(true);
+      } else if (ev.key === 'Escape') { renamingId = null; renderApp(true); }
     }
   });
 
@@ -1083,12 +1340,26 @@
 
   function applyBind(bind, el, isInput) {
     var val = el.type === 'checkbox' ? el.checked : el.value;
+    if (['provider.webSearch', 'provider.deepSearch', 'provider.readUrl', 'provider.safetyCheck', 'provider.imageModeration'].indexOf(bind) >= 0) {
+      val = (val === true || val === 'true');
+    }
     try {
       if (bind.indexOf('provider.') === 0) setPath(activeProvider(), bind.slice(9), val);
       else setPath(state, bind, val);
       save();
       if (bind === 'provider.currency' || bind === 'provider.model') {
         var chip = $('.topbar .chip b'); if (chip) chip.textContent = activeProvider().name + ' ' + activeProvider().model;
+      }
+      if (bind === 'ui.lang') { save(); renderApp(true); return; }
+      if (bind === 'provider.thinking') {
+        var off = val === 'disabled';
+        var es = $('[data-bind="provider.reasoningEffort"]');
+        if (es) { es.disabled = off; if (off) { es.value = ''; activeProvider().reasoningEffort = ''; save(); } }
+        var eb = $('#effortBtn');
+        if (eb) {
+          eb.disabled = off;
+          if (off) { var b = eb.querySelector('b'); if (b) b.textContent = '默认'; }
+        }
       }
       if (el.getAttribute('data-live') === 'preview') {
         var box = $('#previewBox'); if (box) box.innerHTML = previewHTML();
@@ -1190,24 +1461,27 @@
   }
 
   /* ---------------- 聊天 ---------------- */
-  async function sendChat(isRegenerate, msgId) {
+  async function sendChat(isRegenerate, msgId, mode) {
     if (streaming) return;
+    var isContinue = mode === 'continue';
     var s = ensureSession(), p = activeProvider();
     var input = $('#chatInput');
-    var text = isRegenerate ? '' : (input ? input.value.trim() : '');
-    if (!isRegenerate && !text && !pendingFiles.length) { toast('请输入内容或添加附件', 'warn'); return; }
+    var text = (isRegenerate || isContinue) ? '' : (input ? input.value.trim() : '');
+    if (!isRegenerate && !isContinue && !text && !pendingFiles.length) { toast('请输入内容或添加附件', 'warn'); return; }
     if (!p.apiKey) { toast('请先在设置中配置 API Key', 'warn'); switchView('settings', 'providers'); return; }
     if (!p.baseUrl || !p.model) { toast('请填写 Base URL 与模型名', 'warn'); switchView('settings', 'providers'); return; }
 
     var templateText = renderTemplate(state.prompts.template, { input: text });
     var payload = templateText, displayAttachments = [];
-    if (!isRegenerate && pendingFiles.length) {
+    if (!isRegenerate && !isContinue && pendingFiles.length) {
       var parts = [], images = [];
       pendingFiles.forEach(function (f) {
         displayAttachments.push({ name: f.name, size: f.size, kind: f.kind });
         if (f.kind === 'image') {
           parts.push('[图片：' + f.name + ']');
           images.push({ type: 'image_url', image_url: { url: f.dataUrl, detail: 'auto' } });
+        } else if (f.kind === 'file') {
+          parts.push('--- 文档：' + f.name + '（' + f.type + '，' + fmtSize(f.size) + '）---\n' + f.dataUrl);
         } else {
           parts.push('--- 文件：' + f.name + ' ---\n' + f.text);
         }
@@ -1219,18 +1493,21 @@
     var displayContent = text + (displayAttachments.length ? '\n\n[附件] ' + displayAttachments.map(function (a) { return a.name; }).join('、') : '');
 
     var original = text;
-    if (!isRegenerate) {
+    if (!isRegenerate && !isContinue) {
       s.messages.push({
-        id: uid(), role: 'user', content: displayContent, payload: payload,
+        id: uid(), role: 'user', content: displayContent, rawContent: text, payload: payload,
         attachments: displayAttachments, ts: nowStr()
       });
       clearComposer();
-    } else {
+    } else if (isRegenerate) {
       var idx = s.messages.findIndex(function (m) { return m.id === msgId; });
       if (idx < 0) return;
       s.messages = s.messages.slice(0, idx);
       var lastUser = s.messages.slice().reverse().filter(function (m) { return m.role === 'user'; })[0];
-      original = lastUser ? lastUser.content : '';
+      original = lastUser ? (lastUser.rawContent || lastUser.content) : '';
+    } else {
+      var lastU = s.messages.slice().reverse().filter(function (m) { return m.role === 'user'; })[0];
+      original = lastU ? (lastU.rawContent || lastU.content) : '';
     }
     s.updatedAt = Date.now();
     if (!s.title || s.title.indexOf('会话') === 0) s.title = (original || (displayAttachments.length ? '[附件] ' + displayAttachments[0].name : s.title)).slice(0, 22);
@@ -1240,13 +1517,17 @@
     s.messages.push(aMsg);
     streaming = true; save(); renderApp();
 
-    var payloadMessages = [{ role: 'system', content: renderTemplate(state.prompts.system, {}) }];
+    var sysText = renderTemplate(state.prompts.system, {});
+    var um = state.userMeta || {};
+    sysText += '\n\n[用户元信息] 语言：' + (um.language || '未指定') + '；所在地：' + (um.region || '未指定');
+    var payloadMessages = [{ role: 'system', content: sysText }];
     var lim = Math.max(0, Number(p.historyLimit) || 0);
     var history = s.messages.filter(function (m) { return m !== aMsg && !m.streaming && m.content && !m.error; });
     if (lim) history = history.slice(-lim);
     history.forEach(function (m) {
       payloadMessages.push({ role: m.role, content: m.role === 'user' ? (m.payload || m.content) : m.content });
     });
+    if (isContinue) payloadMessages.push({ role: 'user', content: '请继续上面的回答，不要重复已有内容。' });
 
     var body = {
       model: p.model, messages: payloadMessages, stream: true,
@@ -1262,6 +1543,19 @@
     }
     if (p.reasoningEffort && ['openai', 'openrouter', 'custom'].indexOf(p.presetId || p.id) >= 0) {
       body.reasoning_effort = p.reasoningEffort;
+    }
+    if (p.deepSearch && p.thinking !== 'disabled') body.thinking = { type: 'enabled' };
+    var needSearch = !!(p.webSearch || p.deepSearch);
+    var tools = [];
+    if (p.readUrl) tools.push({ type: 'deepseek_read_url', name: 'deepseek_read_url' });
+    if (needSearch) tools.push({ type: 'deepseek_web_search', name: 'deepseek_web_search' });
+    if (tools.length && (p.presetId === 'deepseek' || p.id === 'deepseek')) body.tools = tools;
+    if (p.safetyCheck && (p.presetId === 'deepseek' || p.id === 'deepseek')) {
+      body.safety_check = { level: 'high' };
+      if (p.imageModeration) body.safety_check.image_moderation = true;
+    }
+    if (['deepseek', 'custom'].indexOf(p.presetId || p.id) >= 0) {
+      body.user_metadata = { language: um.language || '', region: um.region || '' };
     }
     var started = Date.now(), usage = null, full = '', fullReasoning = '', done = false;
 
@@ -1344,6 +1638,9 @@
   }
 
   /* ---------------- 启动 ---------------- */
+  if (typeof mermaid !== 'undefined') {
+    try { mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'loose' }); } catch (e) {}
+  }
   state = loadState();
   // 首次打开：直接进入设置（默认 ui.view = settings）
   if (!localStorage.getItem(STORAGE_KEY)) { state.ui.view = 'settings'; state.ui.tab = 'overview'; save(); }
